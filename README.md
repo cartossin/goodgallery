@@ -4,6 +4,11 @@ A web-based photo gallery solution focusing on ui and performance. One Node.js p
 dependencies, libvips for image work, a WebGL grid on the client. Built and
 tested against galleries of 100,000 images.
 
+**Live demo:** [100,000 images](https://ggdemo.s80.me/demo-100000/#fit) ·
+[1,000 images at a larger size](https://ggdemo.s80.me/demo-1000/#size4) ·
+[all demo galleries](https://ggdemo.s80.me/). Pull down the pill at the top
+to change the thumbnail size; click a thumbnail to open the photo.
+
 What makes it different:
 
 - **Sprite-atlas thumbnails.** Small zoom levels are served as a handful of
