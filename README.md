@@ -194,7 +194,7 @@ the originals:
 <folder>/<image>.jpg
 <folder>/gg/<image>.jpg.h200.avif     per-image renditions, AVIF (h200..h1600)
 <folder>/gg/<image>.jpg.h5.v          small lossless copies, the atlas input (h5..h100)
-<folder>/gg/atlas_<id>/               sprite atlases + imagemap for this build
+<folder>/gg/atlas_<id>/               sprite atlases + image map (every photo's exact size) for this build
 <folder>/gg/_manifest.json            the committed listing a pageview renders from
 <folder>/gg/_sources.json             size and time of each photo at the last build
 <folder>/gg/_placeholders.json        photos shown as placeholders, and why
@@ -213,6 +213,14 @@ and `hidden`, or use **Rebuild from scratch** on the admin page.
 
 A manifest is only written after every file it references exists, so an
 interrupted build never leaves a half-served gallery; it just rebuilds.
+
+Each atlas records the layout it was packed under (`_sprite.json`,
+`version`). One packed under an older layout (2.0.0-rc.5 put each photo's
+exact size in the image map) is packed again, once, in the background, at
+startup or on the folder's next check, and the gallery keeps showing the
+old one until the new one is committed. No rendition is made again for it:
+the sizes come from each photo's header (two short libvips calls a photo,
+no pixels decoded).
 
 ## Configuration
 
@@ -268,7 +276,9 @@ is refused as ambiguous).
   (per-image renditions, through the libvips helpers in `lib/vips.js`),
   `lib/build_queue.js`, `lib/placeholders.js` (which photos are shown as
   placeholders, and why) and `lib/atlas.js` (atlases, baked in
-  `lib/sprite_worker.js`).
+  `lib/sprite_worker.js`, with the image map of `lib/imagemap.js`: the
+  photos in order and each one's exact size, so the client lays them out
+  at their true aspect ratio).
 - `lib/auth.js`, `lib/webauthn.js` and `lib/admin_api.js` handle the passkey
   admin; `lib/upload.js` the chunked uploader; `lib/trash.js` the trash;
   `lib/place.js` puts a file under a name without replacing one that is

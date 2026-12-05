@@ -49,8 +49,35 @@
   // imagemap has loaded, and loadImagemap resets the memo.
   var fitAllMemo = { W: -1, H: -1, value: 0 };
 
-  // Binary imagemap format: 'GGMP' (4B) | version u16 LE | reserved u16 |
-  // count u32 LE | widths (count × u16 LE) | NUL-terminated UTF-8 names.
+  // The binary image map (format in lib/imagemap.js): 'GGMP' | version u16 |
+  // reserved u16 | count u32 | then, by version,
+  //   2: widths u16 × count | heights u16 × count | exception count u32 |
+  //      (index u32, width u32, height u32) × exceptions, for a side over 65535
+  //   1: (built by 2.0.0-rc.4 and earlier) widths at a height of 200, u16 × count
+  // | NUL-terminated UTF-8 names. Each photo's entry in spriteMeta.imageMap
+  // is { idx, w, h }: its shape (aspectOf), exact from version 2 on.
+  function readImagemapShapes(buf, dv, count) {
+    var version = dv.getUint16(4, true);
+    var shapes = new Array(count);
+    var i;
+    if (version === 1) {
+      var widthsAt200 = new Uint16Array(buf, 12, count);
+      for (i = 0; i < count; i++) shapes[i] = { w: widthsAt200[i], h: CANONICAL_H };
+      return { shapes: shapes, namesStart: 12 + 2 * count };
+    }
+    if (version !== 2) throw new Error('imagemap version ' + version + ' is not known');
+    var widths = new Uint16Array(buf, 12, count);
+    var heights = new Uint16Array(buf, 12 + 2 * count, count);
+    for (i = 0; i < count; i++) shapes[i] = { w: widths[i], h: heights[i] };
+    var pos = 12 + 4 * count;
+    var exceptions = dv.getUint32(pos, true);
+    pos += 4;
+    for (var e = 0; e < exceptions; e++, pos += 12) {
+      shapes[dv.getUint32(pos, true)] = { w: dv.getUint32(pos + 4, true), h: dv.getUint32(pos + 8, true) };
+    }
+    return { shapes: shapes, namesStart: pos };
+  }
+
   async function loadImagemap() {
     if (!window.imagemapURL) return false;
     var resp = await fetchFromBuild(window.imagemapURL, { credentials: 'same-origin' });
@@ -60,21 +87,21 @@
     var magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
     if (magic !== 'GGMP') throw new Error('imagemap bad magic: ' + magic);
     var count = dv.getUint32(8, true);
-    var widthsBase = 12;
-    var namesBase  = 12 + 2 * count;
-    var widthsArr = new Uint16Array(buf, widthsBase, count);
+    var parsed = readImagemapShapes(buf, dv, count);
     var dec = new TextDecoder();
     var newImages = new Array(count + 1);
     newImages[0] = null;
     var imageMap = {};
-    var pos = namesBase;
+    var pos = parsed.namesStart;
     for (var i = 0; i < count; i++) {
       if (pos >= bytes.length) throw new Error('imagemap truncated: ' + i + ' of ' + count + ' names');
       var end = pos;
       while (end < bytes.length && bytes[end] !== 0) end++;
       var name = dec.decode(bytes.subarray(pos, end));
       newImages[i + 1] = name;
-      imageMap[name] = { idx: i, w: widthsArr[i] };
+      var shape = parsed.shapes[i];
+      // A zero side (a damaged entry) would make the layout divide by zero.
+      imageMap[name] = shape.w > 0 && shape.h > 0 ? { idx: i, w: shape.w, h: shape.h } : { idx: i, w: 1, h: 1 };
       pos = end + 1;
     }
     window.images = newImages;
@@ -82,6 +109,11 @@
     if (window.spriteMeta) spriteMeta.imageMap = imageMap;
     fitAllMemo = { W: -1, H: -1, value: 0 };
     return true;
+  }
+
+  // Width over height of a photo (its imageMap entry), or 1 for an unknown one.
+  function aspectOf(loc) {
+    return loc ? loc.w / loc.h : 1;
   }
 
   var GG_DIR = 'gg';
@@ -517,8 +549,7 @@
     var natRowW = 0, count = 0;
     for (var i = 1; i <= lastimagevalue; i++) {
       var name = images[i];
-      var loc = spriteMeta.imageMap[name];
-      var natW = (loc ? loc.w : CANONICAL_H) * H / CANONICAL_H;
+      var natW = aspectOf(spriteMeta.imageMap[name]) * H;
       if (count > 0 && (natRowW + rowGap(H) * count + natW) > W) {
         var rowScale = Math.min(1.5, (W - rowGap(H) * (count - 1)) / Math.max(1, natRowW));
         totalH += H * rowScale + rowGap(H);
@@ -690,8 +721,7 @@
     var natRowW = 0;
     for (var i = 1; i <= lastimagevalue; i++) {
       var name = images[i];
-      var loc = spriteMeta.imageMap[name];
-      var natW = (loc ? loc.w : CANONICAL_H) * H / CANONICAL_H;
+      var natW = aspectOf(spriteMeta.imageMap[name]) * H;
       var avail = W - rowGap(H) * Math.max(0, current.length - 1);
       if (current.length > 0 && (natRowW + natW + rowGap(H)) > W) {
         rows.push(finalizeRow(current, natRowW, H, W, false));
@@ -712,6 +742,9 @@
   }
 
   function finalizeRow(items, natRowW, H, W, isLast) {
+    // A photo narrower than one drawing pixel (devicePixelRatio) at this
+    // height is drawn one pixel wide, so it shows; wider, at its true width.
+    var minimumTileWidth = 1 / devicePixelRatio();
     var contentW = W - rowGap(H) * Math.max(0, items.length - 1);
     var rowScale = isLast ? lastRowScale(contentW, natRowW) : Math.min(1.5, contentW / Math.max(1, natRowW));
     var h = H * rowScale;
@@ -722,7 +755,7 @@
     // pixel-perfect even with fractional widths.
     return {
       items: items.map(function (it) {
-        return { index: it.index, w: Math.max(0.5, it.natW * rowScale), h: h };
+        return { index: it.index, w: Math.max(minimumTileWidth, it.natW * rowScale), h: h };
       }),
       height: h,
     };
@@ -792,6 +825,19 @@
     tiles: function () {
       return lastTileRects.map(function (t) { return { x: t.x, y: t.y, w: t.w, h: t.h, name: t.name }; });
     },
+    // Where the photo view draws its photo (CSS px), the film strip's tiles,
+    // and a photo's rectangle in an atlas sheet: for the shape checks.
+    mainImage: function () { return mainImageGeom(); },
+    filmstrip: function () {
+      if (!filmTileW) return null;
+      var out = [];
+      for (var i = 0; i < filmTileW.length; i++) {
+        var loc = spriteMeta.imageMap[images[i + 1]];
+        out.push({ name: images[i + 1], slotW: filmTileW[i], drawW: filmPhotoWidth(loc, filmTileW[i]), h: FILM_TILE_H });
+      }
+      return out;
+    },
+    atlasCell: function (name, tier) { return atlasCellRect(spriteMeta.imageMap[name], spriteMeta.atlases[tier]); },
     // Per-image grid tiles with their ideal-tier texture ready, split into
     // on-screen and whole-buffer counts. Lets a harness time "visible done".
     // On-screen tiles the current draw path would put content under (any
@@ -1559,7 +1605,7 @@
   function atlasCellRect(loc, atlas) {
     var spIdx = Math.floor(loc.idx / atlas.cellsPerSprite);
     var posInSprite = loc.idx % atlas.cellsPerSprite;
-    var aspect = loc.w / CANONICAL_H;
+    var aspect = aspectOf(loc);
     var naturalW = aspect * atlas.cellH;
     var sw, sh;
     if (naturalW > atlas.cellW) {
@@ -2112,8 +2158,7 @@
   // already refused. 0 when no tier fits: the tile is drawn from the atlas.
   var TIER_UPSCALE_ALLOWED = 1.3;
   function perImageTierForTile(t, dpr) {
-    var loc = spriteMeta.imageMap[t.name];
-    var aspect = (loc ? loc.w : CANONICAL_H) / CANONICAL_H;
+    var aspect = aspectOf(spriteMeta.imageMap[t.name]);
     var maxSide = gridRenderer.maxTextureSide();
     var wanted = pickPerImageTier(t.h * dpr / TIER_UPSCALE_ALLOWED);
     for (var i = PER_IMAGE_TIERS.length - 1; i >= 0; i--) {
@@ -2241,7 +2286,7 @@
       var name = images[i + 1];
       var loc = name && spriteMeta && spriteMeta.imageMap && spriteMeta.imageMap[name];
       // Aspect-preserving width at FILM_TILE_H, floored at 6px for tappability.
-      var w = loc ? Math.max(6, Math.round(loc.w * FILM_TILE_H / CANONICAL_H)) : FILM_TILE_H;
+      var w = Math.max(6, Math.round(aspectOf(loc) * FILM_TILE_H));
       filmTilePos[i] = x;
       filmTileW[i] = w;
       x += w + FILM_GAP;
@@ -2546,13 +2591,20 @@
       if (!loc) continue;
       var cell = atlasCellRect(loc, atlas);
       var screenX = tx - leftEdge;
-      ctx.drawImage(bm, cell.sx, cell.sy, cell.sw, cell.sh, screenX, yPad, tw, FILM_TILE_H);
+      var drawW = filmPhotoWidth(loc, tw);
+      ctx.drawImage(bm, cell.sx, cell.sy, cell.sw, cell.sh, screenX + (tw - drawW) / 2, yPad, drawW, FILM_TILE_H);
       if (ti + 1 === focusedIdx) {
         ctx.strokeStyle = '#fff';
         ctx.lineWidth = 1.5;
         ctx.strokeRect(screenX + 0.5, yPad + 0.5, tw - 1, FILM_TILE_H - 1);
       }
     }
+  }
+
+  // A film strip slot is whole pixels, and at least 6 wide to be tappable;
+  // the photo is drawn in it at its own aspect, centred.
+  function filmPhotoWidth(loc, slotW) {
+    return Math.min(slotW, aspectOf(loc) * FILM_TILE_H);
   }
 
   // Where + how big to draw the main image.
@@ -2564,9 +2616,12 @@
     if (!loc) return null;
     var W = layoutWidth(), H = layoutHeight();
     var mainH = Math.max(120, H - FILM_H);
-    var natW = loc.w, natH = CANONICAL_H;
+    var natW = loc.w, natH = loc.h;
     var scale = Math.min(W / natW, mainH / natH);
-    var dw = Math.round(natW * scale), dh = Math.round(natH * scale);
+    // Rounded to drawing pixels (devicePixelRatio), not CSS pixels: at 2 to
+    // the CSS pixel, CSS rounding would be off by up to 1 of them.
+    var dpr = devicePixelRatio();
+    var dw = Math.round(natW * scale * dpr) / dpr, dh = Math.round(natH * scale * dpr) / dpr;
     return {
       W: W, mainH: mainH, name: name, natW: natW, natH: natH,
       dw: dw, dh: dh,
@@ -2759,7 +2814,7 @@
     var cell = atlasCellRect(loc, atlas);
     var bitmap = bitmaps[cell.spIdx];
     if (!bitmap) return null;
-    return { bitmap: bitmap, sx: cell.sx, sy: cell.sy, sw: cell.sw, sh: cell.sh, natW: loc.w, natH: CANONICAL_H };
+    return { bitmap: bitmap, sx: cell.sx, sy: cell.sy, sw: cell.sw, sh: cell.sh, natW: loc.w, natH: loc.h };
   }
 
   // 1-finger horizontal drag on the main image becomes a filmstrip scrub: we
